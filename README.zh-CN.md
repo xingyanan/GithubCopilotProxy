@@ -80,6 +80,7 @@ curl http://127.0.0.1:4141/v1/images/generations \
 
 - **Claude Code**：`~/.claude/settings.json` 的 `env` 字段（`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_MODEL` 以及 sonnet / opus / haiku 别名）。支持 `CLAUDE_CONFIG_DIR`。
 - **Codex**：在 `~/.codex/config.toml` 中配置模型、代理和 `model_catalog_json`。桌面端重启后，新会话的模型列表会显示在代理中选定的模型。支持 `CODEX_HOME`。
+- **Antigravity 桌面端**：启用本机代理后，完全退出 Antigravity。在“一键配置”的 Antigravity 行选中一个模型并点“启动”。Copilot Proxy 会将 OpenAI 兼容网关地址和本地 API 密钥传给新进程。下次切换模型、端口或密钥后，从这里重新启动 Antigravity。需要支持自定义模型网关的 Antigravity 版本。
 
 首次写入时原文件会复制为 `*.copilot-proxy.bak`。之后修改端口或访问密钥，已配置的工具会自动同步。
 

@@ -42,6 +42,7 @@ export const DEFAULT_SETTINGS: Settings = {
     reasoningEffort: "",
     providerId: "copilot-proxy",
   },
+  antigravity: { model: "" },
   advanced: { ...DEFAULT_ADVANCED },
 };
 

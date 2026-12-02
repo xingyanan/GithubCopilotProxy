@@ -1,6 +1,8 @@
 import { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, shell, clipboard, safeStorage, net, Notification, dialog } from "electron";
 import * as path from "node:path";
 import * as os from "node:os";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { AppCore } from "../core/app";
 import { L } from "../core/i18n";
 import type { SecretCodec } from "../core/store";
@@ -152,6 +154,48 @@ function safely(fn: () => unknown) {
   try { fn(); } catch (e: any) { dialog.showErrorBox(L("操作失败", "Operation failed"), e?.message ?? String(e)); }
 }
 
+async function launchAntigravity(): Promise<boolean> {
+  if (!core.server.running) throw new Error(L("请先启动代理服务", "Start the proxy first"));
+  const settings = core.settings;
+  const model = settings.antigravity.model;
+  const available = core.state().models.some((entry) => entry.id === model && entry.kind === "chat" && entry.policyState !== "disabled");
+  if (!available) throw new Error(L("请选择可用的 Antigravity 对话模型", "Choose an available chat model for Antigravity"));
+  const baseUrl = core.baseUrl();
+  const host = new URL(baseUrl).hostname;
+  if (host !== "localhost" && !/^127\./.test(host) && host !== "[::1]") {
+    throw new Error(L("Antigravity 的 HTTP 模型网关需要本机回环地址，例如 127.0.0.1", "Antigravity requires a loopback address for an HTTP model gateway, such as 127.0.0.1"));
+  }
+
+  const candidates = process.platform === "win32"
+    ? [process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", "Antigravity", "Antigravity.exe"),
+      process.env.ProgramFiles && path.join(process.env.ProgramFiles, "Antigravity", "Antigravity.exe")]
+    : process.platform === "darwin"
+      ? ["/Applications/Antigravity.app/Contents/MacOS/Antigravity", path.join(os.homedir(), "Applications", "Antigravity.app", "Contents", "MacOS", "Antigravity")]
+      : ["/usr/bin/antigravity", "/usr/local/bin/antigravity"];
+  let executable = candidates.find((candidate): candidate is string => !!candidate && existsSync(candidate));
+  if (!executable) {
+    const result = await dialog.showOpenDialog({
+      title: L("选择 Antigravity 可执行文件", "Select the Antigravity executable"),
+      properties: ["openFile"],
+    });
+    if (result.canceled) return false;
+    executable = result.filePaths[0];
+  }
+  const env = {
+    ...process.env,
+    AGY_LLM_GATEWAY_URL: baseUrl + "/v1",
+    AGY_LLM_GATEWAY_WIRE_PROTOCOL: "openai",
+    AGY_LLM_GATEWAY_API_KEY: settings.apiKey || "copilot-proxy",
+    AGY_LLM_GATEWAY_MODELS: model,
+  };
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(executable, [], { env, detached: true, stdio: "ignore" });
+    child.once("error", reject);
+    child.once("spawn", () => { child.unref(); resolve(); });
+  });
+  return true;
+}
+
 function registerIpc() {
   const handlers: Record<string, (...args: any[]) => unknown> = {
     getState: () => core.state(),
@@ -172,6 +216,7 @@ function registerIpc() {
     restoreClaude: () => core.restoreClaude(),
     applyCodex: () => core.applyCodex(),
     restoreCodex: () => core.restoreCodex(),
+    launchAntigravity,
     openExternal: (url: string) => { if (/^https?:\/\//.test(url)) shell.openExternal(url); },
     copy: (text: string) => clipboard.writeText(text),
     quit: () => { quitting = true; app.quit(); },

@@ -87,6 +87,7 @@ export interface Settings {
     reasoningEffort: "" | "minimal" | "low" | "medium" | "high" | "xhigh";
     providerId: string;
   };
+  antigravity: { model: string };
   advanced: AdvancedSettings;
 }
 

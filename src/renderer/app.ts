@@ -196,11 +196,25 @@ function toolRow(kind: "claude" | "codex"): string {
     </div>`;
 }
 
+function antigravityRow(): string {
+  const disabled = state.loggedIn && state.proxy.running ? "" : " disabled";
+  return `
+    <div class="item">
+      <span class="tool-icon">${ICON_CODEX}</span>
+      <div class="tool">
+        <div class="name">Antigravity</div>
+        <div class="sub">${L("请先完全退出 Antigravity", "Quit Antigravity before launching")}</div>
+      </div>
+      <select class="grow" data-set="antigravity.model" aria-label="Antigravity model"${disabled}>${options(chatModels(), state.settings.antigravity.model, L("选择模型", "Choose a model"))}</select>
+      <button class="btn primary" data-act="launch-antigravity"${disabled}>${L("启动", "Launch")}</button>
+    </div>`;
+}
+
 function renderHome(): string {
   return `
     <div class="list">${accountRow()}${quotaRow()}${serviceRow()}</div>
     <div class="group-head" style="margin-top:16px"><h2>${L("一键配置", "One-click setup")}</h2><span class="aside">${L("原配置自动备份，重启工具后生效", "Backs up your config; restart the tool to apply")}</span></div>
-    <div class="list">${toolRow("claude")}${toolRow("codex")}</div>`;
+    <div class="list">${toolRow("claude")}${toolRow("codex")}${antigravityRow()}</div>`;
 }
 
 // ------------------------------------------------------------------ 模型
@@ -358,6 +372,9 @@ view.addEventListener("click", async (e) => {
         if (file) toast(L(`已写入 ${file}，重启 ${name} 后生效`, `Wrote ${file}. Restart ${name} to apply.`));
         break;
       }
+      case "launch-antigravity":
+        if (await call<boolean>("launchAntigravity")) toast(L("已为新进程传入代理设置", "Proxy settings passed to the new process"));
+        break;
       case "restore-claude":
       case "restore-codex": {
         const file = await call<string>(act === "restore-claude" ? "restoreClaude" : "restoreCodex");

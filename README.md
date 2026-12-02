@@ -80,6 +80,7 @@ What gets written:
 
 - **Claude Code**: the `env` block of `~/.claude/settings.json` (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL` and the sonnet / opus / haiku aliases). Respects `CLAUDE_CONFIG_DIR`.
 - **Codex**: `model`, `model_provider` and a `[model_providers.copilot-proxy]` table in `~/.codex/config.toml`, with `wire_api = "responses"`. Respects `CODEX_HOME`.
+- **Antigravity desktop**: Start the local proxy and fully quit Antigravity. Under **One-click setup**, pick a model in the Antigravity row and click **Launch**. Copilot Proxy passes the OpenAI-compatible gateway and local API key to the new process. Launch it here again after changing the model, port, or key. Requires an Antigravity version with custom model gateway support.
 
 The first time, the original file is copied to `*.copilot-proxy.bak`. If you change the port or API key later, the configured tools are updated automatically.
 
