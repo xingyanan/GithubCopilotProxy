@@ -7,7 +7,7 @@ import { RequestLog, debug } from "./logger";
 import { ENDPOINT } from "./constants";
 import { resolveModel, supportsEndpoint, toAnthropicModelList, toOpenAIModelList, type Resolved } from "./models";
 import { collect, chatStreamToNorm, responsesStreamToNorm, anthropicStreamToNorm, type NormEvent } from "./translate/norm";
-import { normToChatSSE, normToChatJSON, chatToResponsesRequest, chatToAnthropicRequest, chatHasImages, chatInitiator } from "./translate/chat";
+import { normToChatSSE, normToChatJSON, chatPassthroughRequest, chatToResponsesRequest, chatToAnthropicRequest, chatHasImages, chatInitiator } from "./translate/chat";
 import {
   anthropicToChatRequest, normToAnthropicSSE, normToAnthropicJSON, anthropicError, anthropicHasImages, anthropicInitiator, estimateAnthropicTokens,
 } from "./translate/anthropic";
@@ -221,7 +221,7 @@ export class ProxyServer {
     if (supportsEndpoint(r.model, ENDPOINT.chat)) {
       entry.route = "chat (passthrough)";
       try {
-        const up = await this.deps.client.request(ENDPOINT.chat, JSON.stringify({ ...body, model: r.id }), { initiator, vision, signal });
+        const up = await this.deps.client.request(ENDPOINT.chat, JSON.stringify(chatPassthroughRequest(body, r.id)), { initiator, vision, signal });
         await pipe(up, res, entry);
         return;
       } catch (e) {

@@ -90,6 +90,18 @@ export function chatInitiator(messages: any[]): "user" | "agent" {
   return last && last.role === "user" ? "user" : "agent";
 }
 
+// Copilot's Gemini Chat Completions requires properties on a bare object schema.
+export function chatPassthroughRequest(req: any, model: string) {
+  const body = { ...req, model };
+  if (!/^gemini-/i.test(model) || !Array.isArray(body.tools)) return body;
+  body.tools = body.tools.map((tool: any) => {
+    const schema = tool?.function?.parameters;
+    if (tool?.type !== "function" || schema?.type !== "object" || Object.keys(schema).length !== 1) return tool;
+    return { ...tool, function: { ...tool.function, parameters: { ...schema, properties: {} } } };
+  });
+  return body;
+}
+
 // ---------------- 上游适配：chat -> Responses ----------------
 
 export function chatToResponsesRequest(req: any, model: string): any {

@@ -60,6 +60,14 @@ const upstream = http.createServer(async (req, res) => {
   else if (url === "/copilot_internal/user") res.end(JSON.stringify({ copilot_plan: "individual", quota_snapshots: { premium_interactions: { entitlement: 300, remaining: 250, unlimited: false } } }));
   else if (url === "/models") res.end(JSON.stringify(MODELS));
   else if (url === "/chat/completions") {
+    if (j.model.startsWith("gemini-") && j.tools?.some((tool) => {
+      const schema = tool.function?.parameters;
+      return schema?.type === "object" && Object.keys(schema).length === 1;
+    })) {
+      res.writeHead(400);
+      res.end();
+      return;
+    }
     if (!["claude-sonnet-4.5", "claude-sonnet-4", "gemini-2.5-pro", "claude-haiku-4.5"].includes(j.model)) { res.writeHead(400); res.end(JSON.stringify({ error: { message: "unsupported_api_for_model" } })); return; }
     if (!j.stream) { res.end(JSON.stringify({ id: "x", choices: [{ index: 0, message: { role: "assistant", content: "pong" }, finish_reason: "stop" }], usage: { prompt_tokens: 5, completion_tokens: 1 } })); return; }
     if (j.messages?.[0]?.content === "SLOW") {
@@ -144,6 +152,32 @@ await test("GET /v1/models 列出全部模型（含生图）", async () => {
   const j = await (await fetch(BASE + "/v1/models")).json();
   assert.equal(j.data.length, 8);
   assert.ok(j.data.find((m) => m.id === "gpt-image-2.5-sunburst" && m.type === "image"));
+});
+
+await test("Gemini 直通时补齐无参数工具的 properties，保留其他请求字段", async () => {
+  const tools = [
+    { type: "function", function: { name: "list_plugin_accounts", parameters: { type: "object" } } },
+    { type: "function", function: { name: "read_file", parameters: {
+      type: "object", properties: { path: { type: "string" } }, required: ["path"],
+    } } },
+  ];
+  const body = {
+    model: "gemini-2.5-pro", stream: true, reasoning_effort: "high",
+    messages: [{ role: "system", content: [{ type: "text", text: "Test" }] }, { role: "user", content: "Reply OK" }],
+    tools,
+  };
+  const gemini = await post("/v1/chat/completions", body);
+  assert.equal(gemini.status, 200);
+  assert.match(await gemini.text(), /data: \[DONE\]/);
+  assert.deepEqual(lastCall().body, {
+    ...body,
+    tools: [{ ...tools[0], function: { ...tools[0].function, parameters: { type: "object", properties: {} } } }, tools[1]],
+  });
+  const claudeBody = { ...body, model: "claude-sonnet-4.5" };
+  const claude = await post("/v1/chat/completions", claudeBody);
+  assert.equal(claude.status, 200);
+  await claude.text();
+  assert.deepEqual(lastCall().body, claudeBody);
 });
 
 await test("默认值自动填充", async () => {
