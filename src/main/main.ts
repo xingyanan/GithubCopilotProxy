@@ -4,6 +4,7 @@ import * as os from "node:os";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { AppCore } from "../core/app";
+import { antigravityModels } from "../core/models";
 import { L } from "../core/i18n";
 import type { SecretCodec } from "../core/store";
 import type { AppState } from "../shared/types";
@@ -40,6 +41,9 @@ async function bootstrap() {
   core = new AppCore({
     dataDir: process.env.COPILOT_PROXY_HOME || path.join(os.homedir(), ".copilot-proxy"),
     version: app.getVersion(),
+    diagnostics: process.argv.includes("--diagnostics"),
+    captureAntigravity: process.argv.includes("--capture-antigravity"),
+    codexVoiceProbe: process.argv.includes("--codex-voice-probe"),
     systemLocale: app.getLocale(),
     codec: safeCodec,
     // net.fetch 走 Chromium 网络栈：自动使用系统代理 / PAC / 企业证书
@@ -157,9 +161,8 @@ function safely(fn: () => unknown) {
 async function launchAntigravity(): Promise<boolean> {
   if (!core.server.running) throw new Error(L("请先启动代理服务", "Start the proxy first"));
   const settings = core.settings;
-  const model = settings.antigravity.model;
-  const available = core.state().models.some((entry) => entry.id === model && entry.kind === "chat" && entry.policyState !== "disabled");
-  if (!available) throw new Error(L("请选择可用的 Antigravity 对话模型", "Choose an available chat model for Antigravity"));
+  const models = antigravityModels(await core.getModels(), settings.antigravity.model);
+  if (!models.length) throw new Error(L("没有可用的 Antigravity 对话模型，请刷新模型列表", "No chat models are available for Antigravity. Refresh the model list."));
   const baseUrl = core.baseUrl();
   const host = new URL(baseUrl).hostname;
   if (host !== "localhost" && !/^127\./.test(host) && host !== "[::1]") {
@@ -183,15 +186,19 @@ async function launchAntigravity(): Promise<boolean> {
   }
   const env = {
     ...process.env,
-    AGY_LLM_GATEWAY_URL: baseUrl + "/v1",
+    AGY_LLM_GATEWAY_URL: baseUrl + "/antigravity/v1",
     AGY_LLM_GATEWAY_WIRE_PROTOCOL: "openai",
     AGY_LLM_GATEWAY_API_KEY: settings.apiKey || "copilot-proxy",
-    AGY_LLM_GATEWAY_MODELS: model,
+    AGY_LLM_GATEWAY_MODELS: models.map((model) => model.id).join(","),
   };
   await new Promise<void>((resolve, reject) => {
     const child = spawn(executable, [], { env, detached: true, stdio: "ignore" });
     child.once("error", reject);
-    child.once("spawn", () => { child.unref(); resolve(); });
+    child.once("spawn", () => {
+      core.server.armAntigravityCapture(models[0].id);
+      child.unref();
+      resolve();
+    });
   });
   return true;
 }

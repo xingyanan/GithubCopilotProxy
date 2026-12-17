@@ -23,6 +23,7 @@ export interface CopilotModel {
     vision?: boolean;
     streaming?: boolean;
     reasoning?: boolean;
+    reasoningEfforts?: string[];
     structuredOutputs?: boolean;
   };
   raw?: unknown;
@@ -87,7 +88,7 @@ export interface Settings {
     reasoningEffort: "" | "minimal" | "low" | "medium" | "high" | "xhigh";
     providerId: string;
   };
-  antigravity: { model: string };
+  antigravity: { model: string; reasoningEffort: "" | "low" | "medium" | "high" | "xhigh" };
   advanced: AdvancedSettings;
 }
 

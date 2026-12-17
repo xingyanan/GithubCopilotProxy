@@ -20,6 +20,9 @@ import { L, setLang, resolveLang, getLang } from "./i18n";
 export interface AppCoreOptions {
   dataDir: string;
   version: string;
+  diagnostics?: boolean;
+  captureAntigravity?: boolean;
+  codexVoiceProbe?: boolean;
   codec?: SecretCodec;
   /** 系统语言（如 zh-CN / en-US），用于 language=auto */
   systemLocale?: string;
@@ -75,6 +78,9 @@ export class AppCore extends EventEmitter {
       getModels: () => this.getModels(),
       settings: () => this.settings,
       log: this.log,
+      diagnosticsFile: opts.diagnostics ? path.join(opts.dataDir, "proxy-diagnostics.jsonl") : undefined,
+      captureFile: opts.captureAntigravity ? path.join(opts.dataDir, "antigravity-request.json") : undefined,
+      voiceProbeFile: opts.codexVoiceProbe ? path.join(opts.dataDir, "codex-voice-probe.jsonl") : undefined,
     });
     this.log.on("entry", () => this.emitState());
   }
@@ -237,6 +243,7 @@ export class AppCore extends EventEmitter {
           this.modelsUpdatedAt = Date.now();
           this.modelsError = undefined;
           this.autofillDefaults();
+          integ.refreshCodexCatalog(this.codexOptions());
           return m;
         })
         .catch((e) => {
@@ -286,6 +293,7 @@ export class AppCore extends EventEmitter {
 
   async enableModel(id: string) {
     await this.client.enableModel(id);
+    await this.modelsInflight?.catch(() => {});
     await this.refreshModels();
   }
 
@@ -364,24 +372,21 @@ export class AppCore extends EventEmitter {
     return file;
   }
 
-  applyCodex(): string {
+  private codexOptions(): integ.CodexApplyOptions {
     const s = this.settings;
-    const model = s.codex.model || s.defaultModel;
-    const info = this.models.find((m) => m.id === model);
-    const { file, backup } = integ.applyCodex(
-      {
-        providerId: s.codex.providerId,
-        baseUrl: this.baseUrl() + "/v1",
-        apiKey: s.apiKey || undefined,
-        model,
-        modelName: info?.name,
-        supportsVision: info?.supports.vision,
-        reasoningEffort: s.codex.reasoningEffort || undefined,
-        contextWindow: info?.contextWindow,
-        maxOutputTokens: info?.maxOutputTokens,
-      },
-      this.store.getIntegrationBackup("codex"),
-    );
+    return {
+      providerId: s.codex.providerId,
+      baseUrl: this.baseUrl() + "/v1",
+      apiKey: s.apiKey || undefined,
+      model: s.codex.model || s.defaultModel,
+      models: this.models,
+      reasoningEffort: s.codex.reasoningEffort || undefined,
+      voiceProbe: this.opts.codexVoiceProbe,
+    };
+  }
+
+  applyCodex(): string {
+    const { file, backup } = integ.applyCodex(this.codexOptions(), this.store.getIntegrationBackup("codex"));
     this.store.setIntegrationBackup("codex", backup);
     this.emitState();
     return file;

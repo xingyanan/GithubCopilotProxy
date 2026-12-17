@@ -89,8 +89,14 @@ export class CopilotClient {
   }
 
   async listModels(): Promise<CopilotModel[]> {
-    const j = await this.json("/models", undefined);
-    return parseModels(j);
+    const catalog = await this.json("/models", undefined, {
+      extraHeaders: {
+        "openai-intent": "model-access",
+        "x-interaction-type": "model-access",
+        "cache-control": "no-cache",
+      },
+    });
+    return parseModels(catalog);
   }
 
   /** 部分模型需要先接受策略（policy state = unconfigured）才能使用 */

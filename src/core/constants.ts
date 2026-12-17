@@ -42,7 +42,7 @@ export const DEFAULT_SETTINGS: Settings = {
     reasoningEffort: "",
     providerId: "copilot-proxy",
   },
-  antigravity: { model: "" },
+  antigravity: { model: "", reasoningEffort: "" },
   advanced: { ...DEFAULT_ADVANCED },
 };
 
@@ -57,6 +57,8 @@ export const HOSTED_TOOL_TYPES = new Set([
   "local_shell",
   "mcp",
 ]);
+
+export const CODEX_VOICE_PROBE_MODEL = "gpt-4o-mini-transcribe";
 
 export const ENDPOINT = {
   chat: "/chat/completions",

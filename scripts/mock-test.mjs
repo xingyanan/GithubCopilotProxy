@@ -60,6 +60,19 @@ const upstream = http.createServer(async (req, res) => {
   else if (url === "/copilot_internal/user") res.end(JSON.stringify({ copilot_plan: "individual", quota_snapshots: { premium_interactions: { entitlement: 300, remaining: 250, unlimited: false } } }));
   else if (url === "/models") res.end(JSON.stringify(MODELS));
   else if (url === "/chat/completions") {
+    if (j.diagnostic_probe) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: {
+        code: "invalid_value", param: "max_completion_tokens",
+        message: `Invalid max_completion_tokens for ${j.messages[0].content}. Bearer sk-diagnostic-secret`,
+      } }));
+      return;
+    }
+    if (j.model === "gemini-2.5-pro" && j.reasoning_effort === "unsupported-effort") {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "unsupported_value", message: "Unsupported reasoning effort" } }));
+      return;
+    }
     if (j.model.startsWith("gemini-") && j.tools?.some((tool) => {
       const schema = tool.function?.parameters;
       return schema?.type === "object" && Object.keys(schema).length === 1;
@@ -89,7 +102,7 @@ const upstream = http.createServer(async (req, res) => {
     evs.push(d({ choices: [], usage: { prompt_tokens: 42, completion_tokens: 7 } }), "data: [DONE]\n\n");
     sse(res, evs);
   } else if (url === "/responses") {
-    if (j.model !== "gpt-5-codex") { res.writeHead(400); res.end('{"error":{"message":"unsupported_api_for_model"}}'); return; }
+    if (!["gpt-5-codex", "gpt-6.3-astra"].includes(j.model)) { res.writeHead(400); res.end('{"error":{"message":"unsupported_api_for_model"}}'); return; }
     const evs = [
       ev("response.created", { response: { id: "r1" } }),
       ev("response.output_item.added", { output_index: 0, item: { type: "message", id: "m1" } }),
@@ -130,7 +143,7 @@ const UP = `http://127.0.0.1:${upstream.address().port}`;
 const mockFetch = () => (url, init) => fetch(url.replace("https://api.github.com", UP).replace("https://github.com", UP), init);
 
 // ---------------------------------------------------------------- core
-const core = new AppCore({ dataDir: path.join(tmpHome, "data"), version: "test", fetch: mockFetch });
+const core = new AppCore({ dataDir: path.join(tmpHome, "data"), version: "test", diagnostics: true, captureAntigravity: true, fetch: mockFetch });
 core.store.setAuth("gho_test", { login: "octocat" });
 await core.updateSettings({ port: 0 + 41999, autoStartProxy: false });
 await core.startProxy();
@@ -150,8 +163,130 @@ const lastCall = () => calls[calls.length - 1];
 
 await test("GET /v1/models 列出全部模型（含生图）", async () => {
   const j = await (await fetch(BASE + "/v1/models")).json();
-  assert.equal(j.data.length, 8);
+  assert.deepEqual(j.data.map((m) => m.id).sort(), MODELS.data.map((m) => m.id).sort());
+  const request = calls.find((call) => call.path === "/models");
+  assert.equal(request.headers["openai-intent"], "model-access");
+  assert.equal(request.headers["cache-control"], "no-cache");
   assert.ok(j.data.find((m) => m.id === "gpt-image-2.5-sunburst" && m.type === "image"));
+});
+
+await test("Codex 语音探针只在显式启动时声明模型并返回本地测试文本", async () => {
+  const { ProxyServer } = require(path.join(root, "dist/core/server.js"));
+  const probeFile = path.join(tmpHome, "data", "voice-probe.jsonl");
+  const settings = { ...core.settings, apiKey: "voice-probe-test-key" };
+  const probe = new ProxyServer({ client: core.client, getModels: () => core.getModels(), settings: () => settings, log: core.log, voiceProbeFile: probeFile });
+  const base = await probe.start("127.0.0.1", 0);
+  const headers = { Authorization: "Bearer " + settings.apiKey };
+  try {
+    const normal = await fetch(BASE + "/v1/audio/transcriptions", { method: "POST" });
+    assert.equal(normal.status, 404);
+    await normal.text();
+    const unauth = await fetch(base + "/v1/audio/transcriptions", { method: "POST" });
+    assert.equal(unauth.status, 401);
+    await unauth.text();
+    assert.ok(!fs.existsSync(probeFile));
+    const models = await (await fetch(base + "/v1/models", { headers })).json();
+    assert.equal(models.data.find(({ id }) => id === "gpt-4o-mini-transcribe")?.owned_by, "local-mock");
+    const audio = new FormData();
+    audio.append("model", "gpt-4o-mini-transcribe");
+    audio.append("file", new Blob(["discard this audio mock"], { type: "audio/wav" }), "voice.wav");
+    const start = calls.length;
+    const response = await fetch(base + "/v1/audio/transcriptions", { method: "POST", headers, body: audio });
+    assert.equal(response.status, 200);
+    assert.match((await response.json()).text, /Local voice probe/);
+    assert.equal(calls.length, start);
+    const events = fs.readFileSync(probeFile, "utf8").trim().split("\n").map(JSON.parse);
+    assert.deepEqual(events.map(({ event }) => event), ["models", "transcriptions"]);
+    assert.ok(events.every((event) => Object.keys(event).sort().join() === "event,timestamp"));
+  } finally {
+    await probe.stop();
+  }
+});
+
+await test("Antigravity 可切换网关模型，强度覆盖只作用于支持的模型和专用路由", async () => {
+  const previous = core.settings.antigravity;
+  const gemini = MODELS.data.find((entry) => entry.id === "gemini-2.5-pro");
+  const previousSupports = gemini.capabilities.supports;
+  gemini.capabilities.supports = { ...previousSupports, reasoning_effort: ["medium", "high"] };
+  const body = { model: gemini.id, reasoning_effort: "medium", messages: [{ role: "user", content: "Reply OK" }] };
+  const send = async (route, request) => {
+    const response = await post(route, request);
+    assert.equal(response.status, 200);
+    await response.text();
+    return lastCall();
+  };
+  try {
+    await core.updateSettings({ antigravity: { model: gemini.id, reasoningEffort: "high" } });
+    await core.refreshModels();
+    const catalog = await (await fetch(BASE + "/antigravity/v1/models")).json();
+    assert.equal(catalog.data[0].id, gemini.id);
+    assert.ok(catalog.data.some((model) => model.id === "gpt-5-codex"));
+    assert.ok(catalog.data.every((model) => model.type === "chat"));
+    const route = "/antigravity/v1/chat/completions";
+    assert.equal((await send(route, body)).body.reasoning_effort, "high");
+    const responses = await send(route, { ...body, model: "gpt-5-codex" });
+    assert.equal(responses.path, "/responses");
+    assert.equal(responses.body.reasoning.effort, "high");
+    assert.equal((await send("/v1/chat/completions", body)).body.reasoning_effort, "medium");
+    await core.updateSettings({ antigravity: { reasoningEffort: "xhigh" } });
+    assert.equal((await send(route, body)).body.reasoning_effort, "medium");
+    await core.updateSettings({ antigravity: { reasoningEffort: "" } });
+    assert.equal((await send(route, body)).body.reasoning_effort, "medium");
+  } finally {
+    gemini.capabilities.supports = previousSupports;
+    await core.updateSettings({ antigravity: previous });
+    await core.refreshModels();
+  }
+});
+
+await test("诊断日志记录上游 400 和请求结构，并隐藏请求内容和密钥", async () => {
+  const prompt = "private test prompt";
+  const reply = await post("/v1/chat/completions", {
+    model: "gemini-2.5-pro", stream: true, max_completion_tokens: 123,
+    messages: [{ role: "user", content: prompt }], diagnostic_probe: true,
+  });
+  assert.equal(reply.status, 400);
+  await reply.text();
+  const file = path.join(tmpHome, "data", "proxy-diagnostics.jsonl");
+  const text = fs.readFileSync(file, "utf8");
+  const record = JSON.parse(text.trim().split("\n").at(-1));
+  assert.equal(record.upstreamStatus, 400);
+  assert.equal(record.route, "chat (passthrough)");
+  assert.equal(record.param, "max_completion_tokens");
+  assert.equal(record.request.maxCompletionTokens, 123);
+  assert.deepEqual(record.request.roles, { user: 1 });
+  assert.match(record.error, /Invalid max_completion_tokens/);
+  assert.ok(!text.includes(prompt));
+  assert.ok(!text.includes("sk-diagnostic-secret"));
+});
+
+await test("Antigravity 抓包只保存启用后该模型第一次流式 400 的实际转发 JSON", async () => {
+  const file = path.join(tmpHome, "data", "antigravity-request.json");
+  const body = {
+    model: "gemini-2.5-pro", stream: true, diagnostic_probe: true,
+    messages: [{ role: "user", content: [{ type: "text", text: "capture probe" }] }],
+    tools: [{ type: "function", function: { name: "example", parameters: { type: "object" } } }],
+  };
+  async function send(request, status) {
+    const response = await post("/v1/chat/completions", request);
+    assert.equal(response.status, status);
+    await response.text();
+  }
+  await send(body, 400);
+  assert.ok(!fs.existsSync(file));
+  core.server.armAntigravityCapture(body.model);
+  await send({ ...body, model: "claude-sonnet-4.5" }, 400);
+  await send({ ...body, stream: false }, 400);
+  await send({ ...body, diagnostic_probe: false }, 200);
+  assert.ok(!fs.existsSync(file));
+  await send(body, 400);
+  const saved = fs.readFileSync(file);
+  assert.deepEqual(saved, lastCall().raw);
+  const expected = structuredClone(body);
+  expected.tools[0].function.parameters.properties = {};
+  assert.deepEqual(JSON.parse(saved), expected);
+  await send({ ...body, diagnostic_probe: "second failure" }, 400);
+  assert.deepEqual(fs.readFileSync(file), saved);
 });
 
 await test("Gemini 直通时补齐无参数工具的 properties，保留其他请求字段", async () => {
@@ -178,6 +313,17 @@ await test("Gemini 直通时补齐无参数工具的 properties，保留其他�
   assert.equal(claude.status, 200);
   await claude.text();
   assert.deepEqual(lastCall().body, claudeBody);
+});
+
+await test("模型没有可用回退端点时保留 Chat Completions 的原始错误", async () => {
+  const start = calls.length;
+  const reply = await post("/v1/chat/completions", {
+    model: "gemini-2.5-pro", stream: true, reasoning_effort: "unsupported-effort",
+    messages: [{ role: "user", content: "Test" }],
+  });
+  assert.equal(reply.status, 400);
+  assert.equal((await reply.json()).error.message, "Unsupported reasoning effort");
+  assert.deepEqual(calls.slice(start).map((call) => call.path), ["/chat/completions"]);
 });
 
 await test("默认值自动填充", async () => {
@@ -248,6 +394,48 @@ await test("原生 /v1/messages 被上游拒绝时自动回退到 chat 翻译", 
 await test("count_tokens 估算", async () => {
   const j = await (await post("/v1/messages/count_tokens", { model: "x", messages: [{ role: "user", content: "hello world" }] })).json();
   assert.ok(j.input_tokens > 0);
+});
+
+await test("Codex: 未列出的 Astra 按原 ID 直通 Responses，保留推理强度", async () => {
+  const model = "gpt-6.3-astra";
+  const r = await post("/v1/responses", { model, input: "hi", stream: true, reasoning: { effort: "high" } });
+  assert.equal(r.status, 200);
+  assert.match(await r.text(), /response.completed/);
+  assert.equal(lastCall().path, "/responses");
+  assert.equal(lastCall().body.model, model);
+  assert.equal(lastCall().body.reasoning.effort, "high");
+});
+
+await test("Codex: 新模型不匹配前缀或默认模型，上游拒绝时只发一次", async () => {
+  const model = "gpt-5-codex-future";
+  const start = calls.length;
+  const r = await post("/v1/responses", { model, input: "hi" });
+  assert.equal(r.status, 400);
+  assert.match((await r.json()).error.message, /unsupported_api_for_model/);
+  assert.equal(calls.length, start + 1);
+  assert.equal(lastCall().path, "/responses");
+  assert.equal(lastCall().body.model, model);
+});
+
+await test("Codex: 上游 Astra 元数据优先，已停用模型不发请求", async () => {
+  const model = "gpt-6.3-astra";
+  const official = { id: model, name: "Official Astra", supported_endpoints: ["/responses"] };
+  MODELS.data.push(official);
+  try {
+    const models = await core.refreshModels();
+    const matches = models.filter((m) => m.id === model);
+    assert.equal(matches.length, 1);
+    assert.equal(matches[0].name, official.name);
+    official.policy = { state: "disabled" };
+    await core.refreshModels();
+    const start = calls.length;
+    const r = await post("/v1/responses", { model, input: "hi" });
+    assert.equal(r.status, 403);
+    assert.equal(calls.length, start);
+  } finally {
+    MODELS.data.pop();
+    await core.refreshModels();
+  }
 });
 
 await test("Codex: /v1/responses → gpt-5-codex 直通（剥离托管工具）", async () => {
@@ -363,7 +551,7 @@ await test("一键配置 Claude Code：保留原有配置并可精确还原", as
 await test("一键配置 Codex：TOML 顶层键 + provider 表，可精确还原", async () => {
   const file = path.join(process.env.CODEX_HOME, "config.toml");
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const original = `# my config\nmodel = "o3"  # comment\napproval_policy = "on-request"\n\n[mcp_servers.fs]\ncommand = "npx"\n\n[model_providers.copilot-proxy]\nname = "stale"\n`;
+  const original = `# my config\nmodel = "o3"  # comment\nmodel_context_window = 100000\napproval_policy = "on-request"\n\n[mcp_servers.fs]\ncommand = "npx"\n\n[model_providers.copilot-proxy]\nname = "stale"\n`;
   fs.writeFileSync(file, 'model_catalog_json = "original-models.json"\n' + original);
   await core.updateSettings({ codex: { reasoningEffort: "high" } });
   core.applyCodex();
@@ -372,24 +560,50 @@ await test("一键配置 Codex：TOML 顶层键 + provider 表，可精确还原
   assert.match(top, /^model = "gpt-5-codex"$/m);
   assert.match(top, /^model_provider = "copilot-proxy"$/m);
   assert.match(top, /^model_reasoning_effort = "high"$/m);
-  assert.match(top, /^model_max_output_tokens = 128000$/m);
+  assert.doesNotMatch(top, /^model_(?:context_window|max_output_tokens) =/m);
   const catalogFile = path.join(process.env.CODEX_HOME, "copilot-proxy-models.json");
   assert.equal(JSON.parse(/^model_catalog_json = (.+)$/m.exec(top)[1]), catalogFile);
   const catalog = () => JSON.parse(fs.readFileSync(catalogFile, "utf8")).models;
-  assert.equal(catalog().length, 1);
-  assert.equal(catalog()[0].slug, "gpt-5-codex");
-  assert.equal(catalog()[0].visibility, "list");
+  assert.equal(catalog().length, 6);
+  const codexModel = catalog().find((model) => model.slug === "gpt-5-codex");
+  assert.equal(codexModel.visibility, "list");
+  assert.equal(codexModel.default_reasoning_level, "high");
+  assert.deepEqual(codexModel.supported_reasoning_levels.map(({ effort }) => effort), ["low", "medium", "high"]);
+  assert.equal(catalog().find((model) => model.slug === "claude-sonnet-4.5").context_window, 200000);
+  assert.ok(catalog().every((model) => !model.slug.startsWith("gpt-image-") && !model.slug.includes("embedding")));
   assert.match(t, /\[model_providers\.copilot-proxy\]\nname = "GitHub Copilot \(local proxy\)"\nbase_url = "http:\/\/127\.0\.0\.1:41999\/v1"\nwire_api = "responses"/);
   assert.equal((t.match(/\[model_providers\.copilot-proxy\]/g) ?? []).length, 1);
   assert.ok(!t.includes('"stale"'));
   assert.match(t, /\[mcp_servers\.fs\]\ncommand = "npx"/);
   assert.ok(core.state().integrations.codex.applied);
-  await core.updateSettings({ codex: { model: "gemini-2.5-pro" } });
-  core.applyCodex();
-  assert.deepEqual(catalog().map((model) => model.slug), ["gemini-2.5-pro"]);
+  const switched = t.replace('model = "gpt-5-codex"', 'model = "gpt-6.2-astra"');
+  fs.writeFileSync(file, switched);
+  const remote = ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-new-codex"].map((id) => ({
+    id, supported_endpoints: ["/responses"], capabilities: { type: "chat", limits: { max_context_window_tokens: 1050000 } },
+  }));
+  MODELS.data.push(...remote, { ...remote[0], id: "gpt-disabled", policy: { state: "disabled" } });
+  try {
+    await core.refreshModels();
+    assert.equal(fs.readFileSync(file, "utf8"), switched);
+    const listing = await (await fetch(BASE + "/v1/models")).json();
+    for (const model of remote) {
+      assert.equal(listing.data.filter((entry) => entry.id === model.id).length, 1);
+      assert.equal(catalog().find((entry) => entry.slug === model.id).context_window, 1050000);
+    }
+    assert.ok(!catalog().some((model) => model.slug === "gpt-disabled"));
+  } finally {
+    MODELS.data.splice(-remote.length - 1);
+    await core.refreshModels();
+  }
+  const refreshed = await (await fetch(BASE + "/v1/models")).json();
+  for (const model of remote) {
+    assert.ok(!refreshed.data.some((entry) => entry.id === model.id));
+    assert.ok(!catalog().some((entry) => entry.slug === model.id));
+  }
   core.restoreCodex();
   const r = fs.readFileSync(file, "utf8");
   assert.match(r, /^model = "o3"$/m);
+  assert.match(r, /^model_context_window = 100000$/m);
   assert.match(r, /^model_catalog_json = "original-models.json"$/m);
   assert.ok(!/model_provider/.test(r));
   assert.ok(!/model_reasoning_effort/.test(r));

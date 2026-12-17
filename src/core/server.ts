@@ -4,8 +4,9 @@ import type { CopilotModel, LogEntry, Settings } from "../shared/types";
 import { CopilotClient, UpstreamError } from "./copilot";
 import { NotLoggedInError } from "./auth";
 import { RequestLog, debug } from "./logger";
-import { ENDPOINT } from "./constants";
-import { resolveModel, supportsEndpoint, toAnthropicModelList, toOpenAIModelList, type Resolved } from "./models";
+import { writeAntigravityCapture, writeChatDiagnostic, writeVoiceProbeEvent } from "./diagnostics";
+import { CODEX_VOICE_PROBE_MODEL, ENDPOINT } from "./constants";
+import { antigravityModels, resolveModel, supportsAntigravityEffort, supportsEndpoint, toAnthropicModelList, toOpenAIModelList, type Resolved } from "./models";
 import { collect, chatStreamToNorm, responsesStreamToNorm, anthropicStreamToNorm, type NormEvent } from "./translate/norm";
 import { normToChatSSE, normToChatJSON, chatPassthroughRequest, chatToResponsesRequest, chatToAnthropicRequest, chatHasImages, chatInitiator } from "./translate/chat";
 import {
@@ -19,6 +20,9 @@ export interface ProxyDeps {
   getModels(): Promise<CopilotModel[]>;
   settings(): Settings;
   log: RequestLog;
+  diagnosticsFile?: string;
+  captureFile?: string;
+  voiceProbeFile?: string;
 }
 
 type Proto = "openai" | "anthropic";
@@ -35,9 +39,14 @@ const ALLOWED_BETAS = [/^interleaved-thinking/, /^fine-grained-tool-streaming/, 
 
 export class ProxyServer {
   private server?: http.Server;
+  private captureModel?: string;
   private sockets = new Set<import("node:net").Socket>();
 
   constructor(private deps: ProxyDeps) {}
+
+  armAntigravityCapture(model: string) {
+    if (this.deps.captureFile) this.captureModel = model;
+  }
 
   get running() { return !!this.server?.listening; }
 
@@ -92,7 +101,10 @@ export class ProxyServer {
     if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
 
     const url = new URL(req.url ?? "/", "http://localhost");
-    const route = url.pathname.replace(/\/+$/, "").replace(/^\/v1(?=\/)/, "") || "/";
+    const pathname = url.pathname.replace(/\/+$/, "");
+    const antigravity = pathname.startsWith("/antigravity/");
+    const routedPath = antigravity ? pathname.slice("/antigravity".length) : pathname;
+    const route = routedPath.replace(/^\/v1(?=\/)/, "") || "/";
     const proto: Proto = route.startsWith("/messages") ? "anthropic" : "openai";
 
     if (route === "/" || route === "/health") {
@@ -102,22 +114,52 @@ export class ProxyServer {
 
     const entry = this.deps.log.begin(req.method ?? "GET", url.pathname);
     const abort = new AbortController();
+    let chatBody: any;
     res.on("close", () => { if (!res.writableFinished) abort.abort(); });
 
     try {
       this.checkAuth(req);
+      if (antigravity && route !== "/models" && route !== "/chat/completions") {
+        throw new HttpError(404, "Unknown Antigravity endpoint");
+      }
       if (req.method === "GET" && route === "/models") {
-        const models = await this.deps.getModels();
+        const allModels = await this.deps.getModels();
+        const models = antigravity ? antigravityModels(allModels, this.deps.settings().antigravity.model) : allModels;
         const wantAnthropic = !!req.headers["anthropic-version"] || url.searchParams.get("format") === "anthropic";
-        sendJSON(res, 200, wantAnthropic ? toAnthropicModelList(models) : toOpenAIModelList(models));
+        if (wantAnthropic) sendJSON(res, 200, toAnthropicModelList(models));
+        else {
+          const listing = toOpenAIModelList(models);
+          if (this.deps.voiceProbeFile && !antigravity) {
+            writeVoiceProbeEvent(this.deps.voiceProbeFile, "models");
+            if (!listing.data.some(({ id }) => id === CODEX_VOICE_PROBE_MODEL)) {
+              listing.data.push({
+                id: CODEX_VOICE_PROBE_MODEL, object: "model", created: 0, owned_by: "local-mock",
+                display_name: "Local voice probe (mock)", type: "other", supported_endpoints: ["/audio/transcriptions"],
+                context_window: undefined, max_output_tokens: undefined, capabilities: {}, preview: false, premium_multiplier: undefined,
+              });
+            }
+          }
+          sendJSON(res, 200, listing);
+        }
         entry.status = 200;
         return;
       }
       if (req.method !== "POST") throw new HttpError(404, `Unknown endpoint ${req.method} ${url.pathname}`);
 
+      if (this.deps.voiceProbeFile && route === "/audio/transcriptions") {
+        writeVoiceProbeEvent(this.deps.voiceProbeFile, "transcriptions");
+        req.resume();
+        sendJSON(res, 200, { text: "[Local voice probe] Test transcript. No speech recognition was performed." });
+        entry.status = 200;
+        return;
+      }
+
       const raw = await readBody(req);
       switch (route) {
-        case "/chat/completions": await this.chatCompletions(req, res, json(raw), entry, abort.signal); break;
+        case "/chat/completions":
+          chatBody = json(raw);
+          await this.chatCompletions(res, chatBody, entry, abort.signal, antigravity);
+          break;
         case "/responses": await this.responses(req, res, json(raw), entry, abort.signal); break;
         case "/messages": await this.messages(req, res, json(raw), entry, abort.signal); break;
         case "/messages/count_tokens": {
@@ -134,6 +176,9 @@ export class ProxyServer {
       }
     } catch (e: any) {
       this.fail(res, proto, entry, e);
+      if (this.deps.diagnosticsFile && route === "/chat/completions" && entry.status !== 499) {
+        writeChatDiagnostic(this.deps.diagnosticsFile, entry, chatBody, e, this.deps.settings().apiKey);
+      }
     } finally {
       if (entry.status === undefined) entry.status = res.statusCode;
       this.deps.log.finish(entry);
@@ -199,19 +244,23 @@ export class ProxyServer {
     return tapUsage(events, entry);
   }
 
-  private resolve(model: string | undefined, kind: "chat" | "image" | "embeddings", models: CopilotModel[], entry: LogEntry): Resolved {
-    const r = resolveModel(model, kind, models, this.deps.settings());
+  private resolve(model: string | undefined, route: "chat" | "responses" | "image" | "embeddings", models: CopilotModel[], entry: LogEntry): Resolved {
+    const r = resolveModel(model, route, models, this.deps.settings());
     entry.requestedModel = model;
     entry.model = r.id;
     if (!r.id) throw new HttpError(400, "No model specified and no default model available");
+    if (r.model?.policyState === "disabled") throw new HttpError(403, `Model ${r.id} is disabled`);
+    if (route === "responses" && r.model && r.model.kind !== "chat") throw new HttpError(400, `Model ${r.id} is not a chat model`);
     return r;
   }
 
   // ---------------------------------------------------------------------------
 
-  private async chatCompletions(req: http.IncomingMessage, res: http.ServerResponse, body: any, entry: LogEntry, signal: AbortSignal) {
+  private async chatCompletions(res: http.ServerResponse, body: any, entry: LogEntry, signal: AbortSignal, antigravity: boolean) {
     const models = await this.deps.getModels();
     const r = this.resolve(body.model, "chat", models, entry);
+    const effort = this.deps.settings().antigravity.reasoningEffort;
+    if (antigravity && supportsAntigravityEffort(r.model, effort)) body = { ...body, reasoning_effort: effort };
     const messages = body.messages ?? [];
     const initiator = chatInitiator(messages);
     const vision = chatHasImages(messages);
@@ -220,12 +269,17 @@ export class ProxyServer {
 
     if (supportsEndpoint(r.model, ENDPOINT.chat)) {
       entry.route = "chat (passthrough)";
+      const payload = JSON.stringify(chatPassthroughRequest(body, r.id));
       try {
-        const up = await this.deps.client.request(ENDPOINT.chat, JSON.stringify(chatPassthroughRequest(body, r.id)), { initiator, vision, signal });
+        const up = await this.deps.client.request(ENDPOINT.chat, payload, { initiator, vision, signal });
         await pipe(up, res, entry);
         return;
       } catch (e) {
+        if (this.deps.captureFile && this.captureModel === r.id && body.stream === true && e instanceof UpstreamError && e.status === 400) {
+          if (writeAntigravityCapture(this.deps.captureFile, payload)) this.captureModel = undefined;
+        }
         if (!isUnsupportedApi(e) || res.headersSent) throw e;
+        if (r.model && !supportsEndpoint(r.model, ENDPOINT.responses) && !supportsEndpoint(r.model, ENDPOINT.messages)) throw e;
         entry.route = "chat✗";
       }
     }
@@ -237,13 +291,13 @@ export class ProxyServer {
 
   private async responses(req: http.IncomingMessage, res: http.ServerResponse, body: any, entry: LogEntry, signal: AbortSignal) {
     const models = await this.deps.getModels();
-    const r = this.resolve(body.model, "chat", models, entry);
+    const r = this.resolve(body.model, "responses", models, entry);
     const initiator = responsesInitiator(body);
     const vision = responsesHasImages(body);
     entry.initiator = initiator;
     entry.stream = !!body.stream;
 
-    if (supportsEndpoint(r.model, ENDPOINT.responses)) {
+    if (!r.model || supportsEndpoint(r.model, ENDPOINT.responses)) {
       entry.route = "responses (passthrough)";
       const fwd = { ...body, model: r.id };
       const removed = stripHostedTools(fwd);
@@ -254,6 +308,7 @@ export class ProxyServer {
         return;
       } catch (e) {
         if (!isUnsupportedApi(e) || res.headersSent) throw e;
+        if (!r.model || (!supportsEndpoint(r.model, ENDPOINT.chat) && !supportsEndpoint(r.model, ENDPOINT.messages))) throw e;
         entry.route = "responses✗";
       }
     }

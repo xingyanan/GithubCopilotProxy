@@ -205,7 +205,7 @@ function antigravityRow(): string {
         <div class="name">Antigravity</div>
         <div class="sub">${L("请先完全退出 Antigravity", "Quit Antigravity before launching")}</div>
       </div>
-      <select class="grow" data-set="antigravity.model" aria-label="Antigravity model"${disabled}>${options(chatModels(), state.settings.antigravity.model, L("选择模型", "Choose a model"))}</select>
+      <select class="grow" data-set="antigravity.model" aria-label="Antigravity model"${disabled}>${options(chatModels(), state.settings.antigravity.model, L("优先模型（可选）", "Preferred model (optional)"))}</select>
       <button class="btn primary" data-act="launch-antigravity"${disabled}>${L("启动", "Launch")}</button>
     </div>`;
 }
@@ -272,6 +272,7 @@ function renderSettings(): string {
         ${row("Claude Code · Opus", "", `<select data-set="claude.opusModel">${options(chatModels(), s.claude.opusModel, L("同主模型", "Same as main"))}</select>`)}
         ${row(L("Claude Code · 后台模型", "Claude Code · Background"), L("建议选 ×0 模型", "A ×0 model is recommended"), `<select data-set="claude.smallModel">${options(chatModels(), s.claude.smallModel, L("同主模型", "Same as main"))}</select>`)}
         ${row(L("Codex · 推理强度", "Codex · Reasoning effort"), "", sel("codex.reasoningEffort", s.codex.reasoningEffort, [["", L("默认", "Default")], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"]]))}
+        ${row(L("Antigravity · 推理强度", "Antigravity · Reasoning effort"), L("仅覆盖支持该档位的模型", "Overrides only models that support the selected effort"), sel("antigravity.reasoningEffort", s.antigravity.reasoningEffort, [["", L("跟随 Antigravity", "Follow Antigravity")], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"]]))}
         ${row(L("默认生图模型", "Default image model"), L("请求的生图模型不存在时使用", "Used when the requested image model is unavailable"), `<select data-set="imageModel">${options(imageModels(), s.imageModel, L("自动", "Auto"))}</select>`)}
         ${row(L("默认对话模型", "Default chat model"), "", `<select data-set="defaultModel">${options(chatModels(), s.defaultModel, L("自动", "Auto"))}</select>`)}
       </div>
@@ -363,7 +364,11 @@ view.addEventListener("click", async (e) => {
         if (confirm(L("确定退出登录？", "Sign out?"))) await call("logout");
         break;
       case "refreshModels":
-        if (await call("refreshModels")) toast(L("模型列表已刷新", "Model list refreshed"));
+        if (await call("refreshModels")) {
+          toast(state?.integrations.codex.applied
+            ? L("模型列表已刷新，重启 Codex 后可看到更新", "Model list refreshed. Restart Codex to see updates.")
+            : L("模型列表已刷新", "Model list refreshed"));
+        }
         break;
       case "apply-claude":
       case "apply-codex": {

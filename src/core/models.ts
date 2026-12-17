@@ -40,6 +40,9 @@ export function parseModels(raw: any): CopilotModel[] {
         vision: !!supports.vision || !!limits.vision,
         streaming: supports.streaming !== false,
         reasoning: !!(supports.reasoning_effort || supports.adaptive_thinking || supports.max_thinking_budget || supports.thinking),
+        reasoningEfforts: Array.isArray(supports.reasoning_effort)
+          ? supports.reasoning_effort.filter((effort: unknown): effort is string => typeof effort === "string")
+          : undefined,
         structuredOutputs: !!supports.structured_outputs,
       },
       raw: m,
@@ -77,7 +80,8 @@ export interface Resolved {
 }
 
 /** 将客户端请求的模型名解析为 Copilot 上可用的模型 */
-export function resolveModel(requested: string | undefined, kind: "chat" | "image" | "embeddings", models: CopilotModel[], settings: Settings): Resolved {
+export function resolveModel(requested: string | undefined, route: "chat" | "responses" | "image" | "embeddings", models: CopilotModel[], settings: Settings): Resolved {
+  const kind = route === "responses" ? "chat" : route;
   const req = (requested ?? "").trim();
   const byId = new Map(models.map((m) => [m.id.toLowerCase(), m]));
   const ok = (m?: CopilotModel) => !!m && m.kind === kind && m.policyState !== "disabled";
@@ -96,6 +100,13 @@ export function resolveModel(requested: string | undefined, kind: "chat" | "imag
   // 2. 精确匹配
   const exact = hit(req, false);
   if (exact) return exact;
+
+  // Codex 指定的模型可能尚未出现在 /models。避免前缀匹配或默认模型替换它。
+  if (route === "responses" && req) {
+    const model = byId.get(req.toLowerCase()) ?? byId.get(normalize(req));
+    const id = model?.id ?? req;
+    return { id, model, mapped: id !== req };
+  }
 
   // 3. 归一化匹配（claude-sonnet-4-5-20250929 -> claude-sonnet-4.5）
   if (req) {
@@ -140,6 +151,22 @@ export function resolveModel(requested: string | undefined, kind: "chat" | "imag
 function firstOf(models: CopilotModel[], kind: ModelKind): Resolved | undefined {
   const m = models.find((x) => x.kind === kind && x.pickerEnabled && x.policyState !== "disabled") ?? models.find((x) => x.kind === kind && x.policyState !== "disabled");
   return m ? { id: m.id, model: m, mapped: true } : undefined;
+}
+
+export function antigravityModels(models: CopilotModel[], preferred: string): CopilotModel[] {
+  const available = models.filter((model) =>
+    model.kind === "chat" && model.policyState !== "disabled" &&
+    (model.pickerEnabled || model.id === preferred) &&
+    model.endpoints.some((endpoint) => endpoint === ENDPOINT.chat || endpoint === ENDPOINT.responses || endpoint === ENDPOINT.messages),
+  );
+  const first = available.find((model) => model.id === preferred);
+  return first ? [first, ...available.filter((model) => model !== first)] : available;
+}
+
+export function supportsAntigravityEffort(model: CopilotModel | undefined, effort: string): boolean {
+  if (!model?.supports.reasoning || !["low", "medium", "high", "xhigh"].includes(effort)) return false;
+  if (!model.endpoints.includes(ENDPOINT.chat) && !model.endpoints.includes(ENDPOINT.responses)) return false;
+  return model.supports.reasoningEfforts?.includes(effort) ?? effort !== "xhigh";
 }
 
 /** OpenAI 风格 /v1/models 输出 */
